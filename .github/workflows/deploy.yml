@@ -1,0 +1,404 @@
+name: Deploy PebbleDrive
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_file_size:
+        description: 'Max file size (MB) for simple upload'
+        required: false
+        default: '100'
+        type: choice
+        options:
+          - '50'
+          - '100'
+          - '200'
+          - '500'
+      storage_quota:
+        description: 'Storage quota (GB)'
+        required: false
+        default: '10'
+        type: choice
+        options:
+          - '10'
+          - '50'
+          - '100'
+          - '500'
+      upload_rate_limit:
+        description: 'Upload rate limit (per hour)'
+        required: false
+        default: '30'
+        type: choice
+        options:
+          - '10'
+          - '30'
+          - '50'
+          - '100'
+      pages_project_name:
+        description: 'Cloudflare Pages project name'
+        required: false
+        default: 'pebble-drive'
+        type: string
+
+jobs:
+  deploy-backend:
+    runs-on: ubuntu-latest
+    name: Deploy Backend (Workers)
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Install Backend Dependencies
+      run: |
+        cd backend
+        npm ci
+
+    - name: Verify and Configure Backend
+      run: |
+        cd backend
+        echo "🔍 验证后端配置..."
+
+        # 1. 复制示例配置（如果不存在）
+        if [ ! -f wrangler.toml ]; then
+          echo "📋 从示例配置创建 wrangler.toml..."
+          cp wrangler.toml.example wrangler.toml
+        fi
+
+        # 2. 获取或创建 D1 数据库
+        echo "🗄️ 检查 D1 数据库..."
+        DB_ID=$(npx wrangler d1 list --remote | grep pebble-drive-db | awk '{print $2}' || echo "")
+
+        if [ -z "$DB_ID" ]; then
+          echo "⚠️ 未找到数据库 pebble-drive-db，正在创建..."
+          DB_ID=$(npx wrangler d1 create pebble-drive-db --remote --json | jq -r '.database_id')
+          echo "✅ 数据库创建成功: $DB_ID"
+        else
+          echo "✅ 找到数据库 ID: $DB_ID"
+        fi
+
+        # 更新 wrangler.toml 中的 database_id
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+          sed -i '' "s/database_id = \".*\"/database_id = \"$DB_ID\"/" wrangler.toml
+        else
+          sed -i "s/database_id = \".*\"/database_id = \"$DB_ID\"/" wrangler.toml
+        fi
+
+        # 3. 获取或创建 KV Namespace（用于速率限制）
+        echo "🔑 检查 KV Namespace..."
+        KV_ID=$(npx wrangler kv namespace list --remote | grep -E '"title":\s*"RATE_LIMIT"' | grep -v preview | jq -r '.id' || echo "")
+        KV_PREVIEW_ID=$(npx wrangler kv namespace list --remote | grep -E '"title":\s*"RATE_LIMIT_preview"' | jq -r '.id' || echo "")
+
+        if [ -z "$KV_ID" ]; then
+          echo "⚠️ 未找到 RATE_LIMIT KV，正在创建..."
+          KV_ID=$(npx wrangler kv namespace create RATE_LIMIT --remote --json | jq -r '.id')
+          echo "✅ KV Namespace 创建成功: $KV_ID"
+        else
+          echo "✅ 找到 KV ID: $KV_ID"
+        fi
+
+        if [ -z "$KV_PREVIEW_ID" ]; then
+          echo "⚠️ 未找到 RATE_LIMIT_preview KV，正在创建..."
+          KV_PREVIEW_ID=$(npx wrangler kv namespace create RATE_LIMIT --preview --remote --json | jq -r '.id')
+          echo "✅ KV Preview Namespace 创建成功: $KV_PREVIEW_ID"
+        else
+          echo "✅ 找到 KV Preview ID: $KV_PREVIEW_ID"
+        fi
+
+        # 更新 wrangler.toml 中的 KV IDs
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+          # macOS sed 语法
+          sed -i '' "/binding = \"RATE_LIMIT_KV\"/,/preview_id/ {
+            s/id = \".*\"/id = \"$KV_ID\"/
+            s/preview_id = \".*\"/preview_id = \"$KV_PREVIEW_ID\"/
+          }" wrangler.toml
+        else
+          # Linux sed 语法
+          sed -i "/binding = \"RATE_LIMIT_KV\"/,/preview_id/ {
+            s/id = \".*\"/id = \"$KV_ID\"/
+            s/preview_id = \".*\"/preview_id = \"$KV_PREVIEW_ID\"/
+          }" wrangler.toml
+        fi
+
+        # 4. 更新配置参数（如果通过 workflow_dispatch 手动触发）
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          echo "🔧 应用用户自定义配置..."
+
+          MAX_FILE_SIZE="${{ github.event.inputs.max_file_size }}"
+          STORAGE_QUOTA="${{ github.event.inputs.storage_quota }}"
+          UPLOAD_LIMIT="${{ github.event.inputs.upload_rate_limit }}"
+
+          if [ -n "$MAX_FILE_SIZE" ]; then
+            sed -i "s/MAX_FILE_SIZE_MB = \".*\"/MAX_FILE_SIZE_MB = \"$MAX_FILE_SIZE\"/" wrangler.toml
+            echo "  ✓ MAX_FILE_SIZE_MB = $MAX_FILE_SIZE"
+          fi
+
+          if [ -n "$STORAGE_QUOTA" ]; then
+            sed -i "s/STORAGE_QUOTA_GB = \".*\"/STORAGE_QUOTA_GB = \"$STORAGE_QUOTA\"/" wrangler.toml
+            echo "  ✓ STORAGE_QUOTA_GB = $STORAGE_QUOTA"
+          fi
+
+          if [ -n "$UPLOAD_LIMIT" ]; then
+            sed -i "s/UPLOAD_RATE_LIMIT = \".*\"/UPLOAD_RATE_LIMIT = \"$UPLOAD_LIMIT\"/" wrangler.toml
+            echo "  ✓ UPLOAD_RATE_LIMIT = $UPLOAD_LIMIT"
+          fi
+        fi
+
+        echo "✅ 后端配置验证完成"
+        cat wrangler.toml
+      env:
+        CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+    - name: Deploy Backend to Cloudflare Workers
+      uses: cloudflare/wrangler-action@v3
+      with:
+        apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        workingDirectory: 'backend'
+
+    - name: Initialize Database Schema
+      run: |
+        cd backend
+        echo "🗃️ 初始化数据库表结构..."
+        npx wrangler d1 execute pebble-drive-db --remote --file=./migrations/schema.sql || echo "⚠️ 数据库表已存在或初始化失败（可能已存在）"
+      env:
+        CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+    - name: Backend Deployment Success
+      run: |
+        echo "✅ 后端部署成功！"
+        echo "🌐 Worker 已部署，URL 将在下一步获取"
+
+  deploy-frontend:
+    runs-on: ubuntu-latest
+    name: Deploy Frontend (Pages)
+    needs: deploy-backend
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Install Frontend Dependencies
+      run: |
+        cd frontend
+        npm ci
+
+    - name: Get Worker URL
+      id: worker-url
+      run: |
+        cd backend
+        # 从 wrangler.toml 获取 worker 名称
+        WORKER_NAME=$(grep '^name = ' wrangler.toml | sed 's/name = "\(.*\)"/\1/')
+
+        # 获取 Cloudflare 账户的子域名
+        SUBDOMAIN=$(npx wrangler whoami 2>/dev/null | grep 'subdomain' | awk '{print $2}' || echo "")
+
+        if [ -n "$SUBDOMAIN" ]; then
+          WORKER_URL="https://${WORKER_NAME}.${SUBDOMAIN}.workers.dev"
+        else
+          # 回退：使用默认格式
+          WORKER_URL="https://${WORKER_NAME}.workers.dev"
+        fi
+
+        echo "worker_url=${WORKER_URL}" >> $GITHUB_OUTPUT
+        echo "✅ Worker URL: ${WORKER_URL}"
+      env:
+        CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+    - name: Configure Pages Functions
+      run: |
+        cd frontend
+        echo "⚙️ 配置 Pages Functions 代理..."
+
+        # 复制配置模板
+        if [ -f wrangler.toml.example ]; then
+          cp wrangler.toml.example wrangler.toml
+          echo "✅ 已创建 wrangler.toml"
+        fi
+
+        # 更新 BACKEND_URL
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+          sed -i '' "s|BACKEND_URL = \".*\"|BACKEND_URL = \"${{ steps.worker-url.outputs.worker_url }}\"|g" wrangler.toml
+        else
+          sed -i "s|BACKEND_URL = \".*\"|BACKEND_URL = \"${{ steps.worker-url.outputs.worker_url }}\"|g" wrangler.toml
+        fi
+
+        echo "✅ Pages Functions 配置完成"
+        echo "   BACKEND_URL: ${{ steps.worker-url.outputs.worker_url }}"
+
+    - name: Build Frontend
+      run: |
+        cd frontend
+        echo "🏗️ 构建前端..."
+        echo "📡 API 地址: (使用 Pages Functions 代理)"
+        echo "🔐 Turnstile Site Key: ${TURNSTILE_SITE_KEY:0:10}..."
+        npm run build
+
+        # 🔴 关键步骤：复制 Pages Functions 到构建产物
+        echo "📦 复制 Pages Functions..."
+        cp -r functions dist/_functions
+        echo "✅ Functions 复制完成（复制到 dist/_functions）"
+      env:
+        VITE_API_BASE_URL: ''
+        VITE_TURNSTILE_SITE_KEY: ${{ secrets.TURNSTILE_SITE_KEY }}
+
+    - name: Verify Build Output
+      run: |
+        cd frontend
+        echo "🔍 验证构建输出..."
+
+        # 检查环境变量是否正确注入（API_BASE_URL 应为空字符串）
+        if grep -q "ENV_API_BASE_URL = ''" dist/index.html; then
+          echo "✅ API_BASE_URL 注入成功（空字符串，使用 Pages Functions 代理）"
+        else
+          echo "❌ API_BASE_URL 注入失败"
+          exit 1
+        fi
+
+        # 🔴 关键验证：检查 Pages Functions 是否复制成功
+        if [ -d "dist/_functions" ]; then
+          echo "✅ Pages Functions 目录存在（dist/_functions）"
+          echo "   函数列表:"
+          ls -la dist/_functions/
+
+          # 统计 .js 文件数量
+          FUNCTIONS_COUNT=$(find dist/_functions -name "*.js" | wc -l | tr -d ' ')
+          echo "✅ 找到 $FUNCTIONS_COUNT 个 Functions 文件"
+
+          # 🔴 增强验证：检查关键文件是否存在
+          echo ""
+          echo "🔍 验证关键 Functions 文件..."
+
+          MISSING_FILES=0
+
+          # 检查 API 代理函数
+          if [ ! -f "dist/_functions/api/[[path]].js" ]; then
+            echo "❌ 缺失关键文件：dist/_functions/api/[[path]].js"
+            MISSING_FILES=$((MISSING_FILES + 1))
+          else
+            FILE_SIZE=$(stat -c%s "dist/_functions/api/[[path]].js" 2>/dev/null || stat -f%z "dist/_functions/api/[[path]].js" 2>/dev/null)
+            if [ "$FILE_SIZE" -lt 100 ]; then
+              echo "❌ 文件过小（可能损坏）：dist/_functions/api/[[path]].js (${FILE_SIZE} bytes)"
+              MISSING_FILES=$((MISSING_FILES + 1))
+            else
+              echo "✅ API 代理函数存在 (${FILE_SIZE} bytes)"
+            fi
+          fi
+
+          # 检查分享链接代理函数
+          if [ ! -f "dist/_functions/share/[[token]].js" ]; then
+            echo "❌ 缺失关键文件：dist/_functions/share/[[token]].js"
+            MISSING_FILES=$((MISSING_FILES + 1))
+          else
+            FILE_SIZE=$(stat -c%s "dist/_functions/share/[[token]].js" 2>/dev/null || stat -f%z "dist/_functions/share/[[token]].js" 2>/dev/null)
+            if [ "$FILE_SIZE" -lt 100 ]; then
+              echo "❌ 文件过小（可能损坏）：dist/_functions/share/[[token]].js (${FILE_SIZE} bytes)"
+              MISSING_FILES=$((MISSING_FILES + 1))
+            else
+              echo "✅ 分享链接代理函数存在 (${FILE_SIZE} bytes)"
+            fi
+          fi
+
+          # 检查下载代理函数
+          if [ ! -f "dist/_functions/download/[[token]].js" ]; then
+            echo "❌ 缺失关键文件：dist/_functions/download/[[token]].js"
+            MISSING_FILES=$((MISSING_FILES + 1))
+          else
+            FILE_SIZE=$(stat -c%s "dist/_functions/download/[[token]].js" 2>/dev/null || stat -f%z "dist/_functions/download/[[token]].js" 2>/dev/null)
+            if [ "$FILE_SIZE" -lt 100 ]; then
+              echo "❌ 文件过小（可能损坏）：dist/_functions/download/[[token]].js (${FILE_SIZE} bytes)"
+              MISSING_FILES=$((MISSING_FILES + 1))
+            else
+              echo "✅ 下载代理函数存在 (${FILE_SIZE} bytes)"
+            fi
+          fi
+
+          # 验证结果
+          if [ "$MISSING_FILES" -gt 0 ]; then
+            echo ""
+            echo "❌❌❌ Functions 验证失败：$MISSING_FILES 个关键文件缺失或损坏"
+            echo ""
+            echo "⚠️ 这将导致严重的安全问题："
+            echo "   - 分享链接可以绕过下载次数限制"
+            echo "   - 过期链接依然可以访问"
+            echo "   - 密码保护失效"
+            echo "   - API 请求可能暴露后端地址"
+            echo ""
+            echo "🔧 解决方法："
+            echo "   1. 检查 frontend/functions/ 目录是否存在这些文件"
+            echo "   2. 检查构建步骤中的 'cp -r functions dist/_functions' 是否执行"
+            echo "   3. 检查文件路径是否正确（注意 [[path]] 和 [[token]] 语法）"
+            exit 1
+          fi
+
+          echo ""
+          echo "✅✅✅ 所有关键 Functions 文件验证通过"
+        else
+          echo "❌ Pages Functions 目录不存在（dist/_functions）"
+          echo "⚠️ 这将导致严重的安全问题："
+          echo "   - 分享链接可以绕过下载次数限制"
+          echo "   - 过期链接依然可以访问"
+          echo "   - 密码保护失效"
+          exit 1
+        fi
+
+        if grep -q "VITE_TURNSTILE_SITE_KEY = '${{ secrets.TURNSTILE_SITE_KEY }}'" dist/index.html; then
+          echo "✅ TURNSTILE_SITE_KEY 注入成功"
+        else
+          echo "⚠️ TURNSTILE_SITE_KEY 注入失败（可能未配置）"
+        fi
+
+    - name: Deploy Frontend to Cloudflare Pages
+      uses: cloudflare/wrangler-action@v3
+      with:
+        apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        command: pages deploy dist --project-name=${{ github.event.inputs.pages_project_name || secrets.PAGES_PROJECT_NAME || 'pebble-drive' }}
+        workingDirectory: 'frontend'
+
+    - name: Deployment Complete
+      run: |
+        echo "🎉 PebbleDrive 完整部署成功！"
+        echo ""
+        echo "📋 部署信息："
+        echo "   🔧 后端 API: ${{ steps.worker-url.outputs.worker_url }}"
+        echo "   🎨 前端应用: 查看上方 Pages 部署输出获取 URL"
+        echo ""
+        echo "⚠️  重要提醒：首次部署后需要配置 Worker Secrets"
+        echo ""
+        echo "📌 必需的 Worker Secrets（后端密钥）："
+        echo "   1. AUTH_PASSWORD          - 登录密码（必需）"
+        echo "   2. AUTH_TOKEN_SECRET      - JWT 密钥，32位随机字符串（必需）"
+        echo "   3. TURNSTILE_SECRET_KEY   - Turnstile 验证密钥（必需）"
+        echo ""
+        echo "🔧 配置命令（在本地运行）："
+        echo "   cd backend"
+        echo "   echo 'your-password' | npx wrangler secret put AUTH_PASSWORD"
+        echo "   openssl rand -base64 32 | npx wrangler secret put AUTH_TOKEN_SECRET"
+        echo "   echo 'your-turnstile-secret' | npx wrangler secret put TURNSTILE_SECRET_KEY"
+        echo ""
+        echo "📌 必需的 GitHub Secrets（前端构建）："
+        echo "   CLOUDFLARE_API_TOKEN      - 已配置 ✅"
+        echo "   CLOUDFLARE_ACCOUNT_ID     - 已配置 ✅"
+        echo "   TURNSTILE_SITE_KEY        - Turnstile 站点密钥"
+        echo "   PAGES_PROJECT_NAME        - Pages 项目名（可选，默认 pebble-drive）"
+        echo ""
+        echo "🔑 获取 Turnstile 密钥："
+        echo "   访问 https://dash.cloudflare.com/?to=/:account/turnstile"
+        echo "   创建站点后获取 Site Key 和 Secret Key"
+        echo ""
+        echo "📝 更多配置说明："
+        echo "   - 查看 backend/wrangler.toml 调整文件大小限制、速率限制等"
+        echo "   - 所有环境变量都在 wrangler.toml [vars] 部分"

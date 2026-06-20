@@ -1,0 +1,66 @@
+# Dependencies
+node_modules/
+# package-lock.json  # 注释掉，允许提交以支持 npm ci
+
+# Build output
+dist/
+.output/
+.vercel/
+.netlify/
+
+# Environment variables
+.env
+.env.local
+.env.production
+.env.turnstile
+.dev.vars
+
+# Wrangler
+.wrangler/
+.mf/
+
+# Wrangler config with secrets (use wrangler.toml.example instead)
+# Prevent committing personal database_id and other sensitive info
+backend/wrangler.toml
+frontend/wrangler.toml
+short-link-proxy/wrangler.toml
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Temporary files
+*.tmp
+*.bak
+*.backup
+
+# Backup directory (created by npm run upgrade)
+.backup/
+
+# Deployment scripts (use npm scripts instead)
+*.sh
+!scripts/*.sh
+
+# Claude collaboration memory (local development notes)
+claude.md
+CLAUDE.md
+
+# Claude Code settings (local development configuration)
+.claude/
+
+# Short link proxy (local development only)
+short-link-proxy/
+
+# WAF configuration tools (optional, local use only)
+backend/tools/
